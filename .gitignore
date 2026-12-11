@@ -1,0 +1,21 @@
+# Local environment and caches
+.DS_Store
+__pycache__/
+*.py[cod]
+/.venv/
+
+# Local projects, captures, and exports
+/TEST/
+/projects/
+/test-images/
+/samples/
+/exports/
+.map-scan.json
+.map-scan.preview
+.map-scan-*
+mosaic-*/
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]

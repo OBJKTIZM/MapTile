@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MapTile</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="finder" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7-9 9m7 0v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
+    <symbol id="fit" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+    <symbol id="crop-icon" viewBox="0 0 24 24"><path d="M7 3v14h14M3 7h14v14"/></symbol>
+    <symbol id="outline" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/></symbol>
+    <symbol id="warning" viewBox="0 0 24 24"><path d="M12 8v5m0 3v.1M10.4 4.3l-8 14A1 1 0 0 0 3.3 20h17.4a1 1 0 0 0 .9-1.7l-8-14a1.8 1.8 0 0 0-3.2 0z"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
+  </svg>
+  <main>
+    <aside aria-label="Project controls">
+      <div class="sidebar-header">
+        <div class="brand"><span class="mark"><svg aria-hidden="true"><use href="#layers"/></svg></span><h1>MapTile</h1></div>
+        <div class="project-location">
+          <div id="project-name" class="project-name">Project</div>
+          <button id="finder-button" class="finder-button" title="Show project folder in Finder" aria-label="Show project folder in Finder" disabled>
+            <svg aria-hidden="true"><use href="#finder"/></svg>
+          </button>
+        </div>
+        <div class="project-actions">
+          <button id="new-button" class="action" title="Start a new project">
+            <svg aria-hidden="true"><use href="#plus"/></svg> New
+          </button>
+          <button id="open-button" class="action" title="Open a saved project">
+            <svg aria-hidden="true"><use href="#folder"/></svg> Open
+          </button>
+        </div>
+      </div>
+      <details class="aside-section" open>
+        <summary><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg><svg aria-hidden="true"><use href="#download"/></svg><span>Export</span></summary>
+        <div class="section-body export-options">
+          <button id="export-button" class="action" title="Export the full-resolution mosaic" disabled>
+            <svg aria-hidden="true"><use href="#layers"/></svg> Mosaic TIFF
+          </button>
+          <button id="crop-toggle" class="action" title="Select a native-resolution crop to export" aria-pressed="false" disabled>
+            <svg aria-hidden="true"><use href="#crop-icon"/></svg> Crop PNG
+          </button>
+          <div id="cropbar" class="crop-options" hidden>
+            <p class="quiet">Drag on the mosaic to select an area.</p>
+            <span id="selection-text" class="quiet"></span>
+            <div class="crop-actions">
+              <button id="inspect" class="action" disabled>Preview</button>
+              <a id="crop-download" class="action" download hidden><svg aria-hidden="true"><use href="#download"/></svg> Save PNG</a>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="aside-section review-section">
+        <summary><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg><svg aria-hidden="true"><use href="#warning"/></svg><span>Alignment</span><span id="review-count" class="count">0</span></summary>
+        <div class="section-body"><div id="review-list" class="review-list"><p class="quiet">Join checks will appear here.</p></div></div>
+      </details>
+      <details class="aside-section">
+        <summary><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg><svg aria-hidden="true"><use href="#layers"/></svg><span>Sources</span><span id="source-count" class="count">0</span></summary>
+        <div class="section-body source-panel">
+          <button id="outline-btn" class="action" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#outline"/></svg> Source outlines</button>
+          <div id="source-list" class="source-list"></div>
+        </div>
+      </details>
+    </aside>
+    <section id="stage" class="stage" aria-label="Mosaic viewer">
+      <canvas id="viewer" aria-label="Stitched screenshot mosaic"></canvas>
+      <div id="empty" class="empty"><span class="spinner"></span><span id="empty-text">Reading screenshots</span></div>
+      <div class="zoom-toolbar" role="toolbar" aria-label="Viewer controls" hidden>
+        <button id="minus-btn" title="Zoom out" aria-label="Zoom out"><svg aria-hidden="true"><use href="#minus"/></svg></button>
+        <button id="scale-btn" class="scale" title="Show native pixels" aria-label="Show native pixels">100%</button>
+        <button id="plus-btn" title="Zoom in" aria-label="Zoom in"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+        <span class="divider"></span>
+        <button id="fit-btn" title="Fit mosaic" aria-label="Fit mosaic"><svg aria-hidden="true"><use href="#fit"/></svg></button>
+      </div>
+      <div class="work-status">
+        <span id="process" class="process" role="status">Reading screenshots</span>
+        <progress id="processing-progress" class="processing-progress" aria-label="Batch progress" hidden></progress>
+        <span id="project-notice" class="quiet" aria-live="polite" hidden></span>
+        <span id="import-status" class="quiet" role="status" hidden></span>
+        <progress id="import-progress" class="processing-progress" aria-label="Screenshot upload progress" hidden></progress>
+      </div>
+      <div id="drop-overlay" class="drop-overlay" aria-hidden="true" hidden>
+        <div><svg aria-hidden="true"><use href="#upload"/></svg><span>Drop screenshots to import</span></div>
+      </div>
+    </section>
+  </main>
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <div class="dialog-heading">
+      <div><h2 id="import-title">Import screenshots</h2></div>
+      <form method="dialog"><button value="cancel" title="Cancel import" aria-label="Cancel import"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+    </div>
+    <div class="import-prompt">
+      <p id="import-hint" class="quiet"></p>
+      <div class="import-actions">
+        <button id="import-new" class="action"><svg aria-hidden="true"><use href="#plus"/></svg> New project</button>
+        <button id="import-open" class="action"><svg aria-hidden="true"><use href="#folder"/></svg> Open project</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="new-dialog" aria-labelledby="new-title">
+    <div class="dialog-heading">
+      <div><h2 id="new-title">New project</h2></div>
+      <form method="dialog"><button title="Close" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+    </div>
+    <form id="new-form" class="new-form">
+      <label for="new-name">Project name</label>
+      <input id="new-name" name="name" type="text" required autocomplete="off" autofocus aria-describedby="new-hint">
+      <p id="new-hint" class="quiet">MapTile will create and save a project folder at the location you choose.</p>
+      <p id="new-error" class="quiet" role="alert" hidden></p>
+      <button id="new-submit" class="action" type="submit"><svg aria-hidden="true"><use href="#folder"/></svg> Choose location</button>
+    </form>
+  </dialog>
+  <dialog id="crop-dialog" aria-labelledby="crop-title">
+    <div class="dialog-heading">
+      <div><h2 id="crop-title">Export crop</h2><p id="crop-details" role="status"></p></div>
+      <a id="download-link" class="action" download><svg aria-hidden="true"><use href="#download"/></svg> Save PNG</a>
+      <form method="dialog"><button title="Close crop" aria-label="Close crop"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+    </div>
+    <div class="crop-image-wrap"><img id="crop-image" alt="Selected full-resolution region"></div>
+  </dialog>
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="dialog-heading">
+      <div><h2 id="export-title">Export mosaic</h2><p id="export-status" class="quiet" role="status"></p></div>
+      <form method="dialog"><button title="Close export" aria-label="Close export"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+    </div>
+    <div class="export-details">
+      <progress id="export-progress" class="processing-progress" aria-label="Mosaic export progress" hidden></progress>
+      <p id="export-folder" class="quiet" hidden></p>
+      <ul id="export-files" hidden></ul>
+    </div>
+  </dialog>
+</body>
+</html>
