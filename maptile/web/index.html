@@ -48,7 +48,7 @@
       <details class="aside-section" open>
         <summary><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg><svg aria-hidden="true"><use href="#download"/></svg><span>Export</span></summary>
         <div class="section-body export-options">
-          <button id="export-button" class="action" title="Export the full-resolution mosaic" disabled>
+          <button id="export-button" class="action" title="Export a full-resolution TIFF" disabled>
             <svg aria-hidden="true"><use href="#layers"/></svg> Mosaic TIFF
           </button>
           <button id="crop-toggle" class="action" title="Select a native-resolution crop to export" aria-pressed="false" disabled>
@@ -138,9 +138,16 @@
       <form method="dialog"><button title="Close export" aria-label="Close export"><svg aria-hidden="true"><use href="#close"/></svg></button></form>
     </div>
     <div class="export-details">
+      <fieldset id="export-modes" class="export-modes" aria-label="Export mode">
+        <label><input type="radio" name="export-mode" value="full" checked> Full Mosaic</label>
+        <label><input type="radio" name="export-mode" value="clean-rectangle"> Clean Rectangle</label>
+      </fieldset>
+      <canvas id="export-overview" class="export-overview" aria-label="Mosaic overview with the clean rectangle outlined" hidden></canvas>
+      <p id="export-summary" class="quiet" role="status" hidden></p>
       <progress id="export-progress" class="processing-progress" aria-label="Mosaic export progress" hidden></progress>
       <p id="export-folder" class="quiet" hidden></p>
       <ul id="export-files" hidden></ul>
+      <button id="export-submit" class="action" type="button" disabled><svg aria-hidden="true"><use href="#download"/></svg><span>Export TIFF</span></button>
     </div>
   </dialog>
 </body>

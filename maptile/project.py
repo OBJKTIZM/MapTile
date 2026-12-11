@@ -4,7 +4,6 @@ from dataclasses import dataclass, replace
 from io import BytesIO
 from itertools import combinations
 import json
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageChops
@@ -18,6 +17,7 @@ from .layout import refine_layout
 IMAGE_TYPES = {".png", ".jpg", ".jpeg"}
 MAX_CROP_EDGE = 4096
 RENDER_TILE_SIZE = 512
+VIEWER_PNG_COMPRESSION = 3
 MIN_CORRECTED_OVERLAP = 0.045
 SCREEN_FROM = 16
 FALLBACKS_PER_SOURCE = 4
@@ -35,6 +35,10 @@ class LayoutHistory:
     matches: dict[tuple[str, str], Candidate | None]
     screened: dict[tuple[str, str], float]
     refinement: dict | None
+
+
+class SavedLayoutMismatch(ValueError):
+    """The current screenshots cannot reproduce the saved layout exactly."""
 
 
 def _corners(source):
@@ -68,7 +72,8 @@ def is_whole_pixel_shift(matrix):
 
 class Mosaic:
     def __init__(self, paths, mask_corner=(0, 0), progress=lambda _message: None, *,
-                 previous=None, fingerprints=None, on_progress=None, saved_layout=None, images=None):
+                 previous=None, fingerprints=None, on_progress=None, saved_layout=None,
+                 require_saved_layout=False, images=None):
         paths = list(paths)
         self.images = images if images is not None else (previous.images if previous else SourceImages())
 
@@ -128,12 +133,14 @@ class Mosaic:
                 continue
             seen.add(source.content_hash)
             self.sources.append(source)
+        source_hashes = tuple(source.content_hash for source in self.sources)
+        if require_saved_layout and (history is None or source_hashes != history.source_hashes):
+            raise SavedLayoutMismatch("The screenshots no longer match the saved layout. Open the project to update it.")
         if not self.sources:
             if fingerprints is None:
                 raise ValueError("No readable PNG or JPEG screenshots were found.")
             self.restored = bool(history is not None and not history.source_hashes and previous is None)
             return
-        source_hashes = tuple(source.content_hash for source in self.sources)
         self.frame = source_hashes[0]
 
         def add_join(a, b, estimate):
@@ -359,19 +366,19 @@ class Mosaic:
                 contributors.update(used)
         return output, sorted(contributors)
 
-    def _png(self, image):
+    def _png(self, image, *, compress_level=6):
         buffer = BytesIO()
         options = {"icc_profile": self.profile} if self.profile else {}
         if comment := image.info.get("pnginfo"):
             options["pnginfo"] = comment
-        image.save(buffer, format="PNG", **options)
+        image.save(buffer, format="PNG", compress_level=compress_level, **options)
         return buffer.getvalue()
 
     def preview(self):
         left, top, right, bottom = self.bounds
         factor = min(1, 1600 / max(right - left, bottom - top))
         image, _ = self.render_region(self.bounds, factor, factor)
-        return self._png(image)
+        return self._png(image, compress_level=VIEWER_PNG_COMPRESSION)
 
     def crop(self, x, y, width, height, *, metadata=True):
         left, top, right, bottom = self.bounds
@@ -381,7 +388,7 @@ class Mosaic:
             raise ValueError("Select a crop inside the mosaic bounds.")
         image, sources = self.render_region((x, y, x + width, y + height))
         if not metadata:
-            return self._png(image)
+            return self._png(image, compress_level=VIEWER_PNG_COMPRESSION)
         # Reconstruct provenance using the same priority and transforms.
         # This reports contributors in priority order and records the review state.
         metadata = {"x": x, "y": y, "width": width, "height": height, "color": self.color,
@@ -393,7 +400,7 @@ class Mosaic:
                     "review": self.state()["review"]}
         info = PngInfo()
         # Preserve the provenance field used by existing crop readers.
-        info.add_itxt("Map Scan", json.dumps(metadata))
+        info.add_itxt("MapTile", json.dumps(metadata))
         image.info["pnginfo"] = info
         return self._png(image)
 

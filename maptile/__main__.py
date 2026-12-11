@@ -15,13 +15,14 @@ from time import sleep
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .export import EXPORT_FILES, ExportQueue, export_mosaic
+from .coverage import find_clean_rectangle
+from .export import CLEAN_RECTANGLE, EXPORT_FILES, FULL_MOSAIC, ExportQueue, export_mosaic
 from .images import SourceImages
 from .imports import publish_screenshots, read_manifest, stage_screenshots
-from .persistence import PROJECT_FILE, SavedProject, read_preview, read_project, write_preview, write_project
+from .persistence import PROJECT_FILE, SAVED_FILES, SavedProject, read_preview, read_project, write_preview, write_project
 from .picker import pick_folder, show_in_finder
-from .project import IMAGE_TYPES, Mosaic
-from .watch import FolderWatcher
+from .project import IMAGE_TYPES, Mosaic, SavedLayoutMismatch
+from .watch import Fingerprint, FolderWatcher
 
 
 WEB = Path(__file__).with_name("web")
@@ -41,12 +42,24 @@ def list_images(inputs):
     return paths
 
 
+def command_mosaic(paths, folder, mask_corner):
+    saved = read_project(folder / PROJECT_FILE) if folder else None
+    if saved and (mask_corner is None or mask_corner == saved.layout.mask_corner):
+        mosaic = Mosaic(saved.inputs, saved.layout.mask_corner, progress=print, saved_layout=saved.layout,
+                        require_saved_layout=True)
+        if tuple(source.path for source in mosaic.sources) != saved.source_paths:
+            raise ValueError("The screenshots no longer match the saved layout. Open the project to update it.")
+        return mosaic, saved.revision
+    return Mosaic(paths, mask_corner or (0, 0), progress=print), uuid4().hex
+
+
 @dataclass(frozen=True)
 class Snapshot:
     revision: str
     mosaic: Mosaic
     preview: bytes | None
     state: dict
+    project_id: str | None
 
 
 @dataclass(frozen=True)
@@ -99,7 +112,7 @@ class Workspace:
 
     def import_screenshots(self, expected, stream, files):
         target = self.current_target(expected)
-        with TemporaryDirectory(prefix=".map-scan-import-", dir=target.folder) as temporary:
+        with TemporaryDirectory(prefix=".maptile-import-", dir=target.folder) as temporary:
             staged, skipped = stage_screenshots(stream, files, Path(temporary))
             with self.folder_lock:
                 self.current_target(expected)
@@ -112,7 +125,7 @@ class Workspace:
             count = f" {completed}/{total}" if total else ""
             print(message + count, flush=True)
 
-    def build(self, paths, mask_corner, fingerprints=None, saved=None, *, just_created=False):
+    def build(self, paths, mask_corner, fingerprints=None, saved=None, *, just_created=False, restore_only=False):
         total_files = len(paths)
 
         def report(message, completed=0, total=0):
@@ -124,17 +137,24 @@ class Workspace:
             previous = self.snapshots[0].mosaic if self.snapshots else None
             mosaic = Mosaic(paths, mask_corner, on_progress=report,
                             previous=previous, fingerprints=fingerprints,
-                            saved_layout=saved.layout if saved else None, images=self.images)
+                            saved_layout=saved.layout if saved else None, require_saved_layout=restore_only,
+                            images=self.images)
+            if saved and saved.source_paths and not mosaic.sources:
+                self.activity = Activity(False, "Could not read the saved screenshots. The layout file was kept.")
+                return False
             source_paths = tuple(source.path for source in mosaic.sources)
             restored = bool(saved and mosaic.restored and tuple(paths) == saved.inputs
                             and source_paths == saved.source_paths)
+            if restore_only and not restored:
+                return False
             revision = saved.revision if restored else uuid4().hex
             preview = read_preview(self.folder, revision) if restored else None
             rendered_preview = preview is None and bool(mosaic.bounds)
             if rendered_preview:
                 report("Rendering preview")
                 preview = mosaic.preview()
-            snapshot = Snapshot(revision, mosaic, preview, mosaic.state())
+            target = self.target
+            snapshot = Snapshot(revision, mosaic, preview, mosaic.state(), target.id if target else None)
             if self.project_writable:
                 try:
                     saved_at = saved.saved_at if restored else write_project(
@@ -152,11 +172,33 @@ class Workspace:
                             print(f"Could not cache the overview: {error}", flush=True)
             self.snapshots = (snapshot, *self.snapshots[:1])
             self.activity = Activity(False)
+            return True
         except ProjectSelectionPending:
             self.activity = Activity(True, "Opening project")
+        except SavedLayoutMismatch:
+            pass
         except Exception as error:
             self.activity = Activity(False, str(error))
             print(f"Could not build the mosaic: {error}", flush=True)
+        return False
+
+    def _restore_before_watching(self, watcher, saved, mask_corner):
+        if not saved or not saved.source_paths or mask_corner != saved.layout.mask_corner:
+            return False
+        fingerprints = {}
+        try:
+            for path in saved.inputs:
+                if not path.is_file():
+                    return False
+                fingerprints[path] = Fingerprint.of(path)
+        except OSError:
+            return False
+        # The saved hashes and before/after fingerprints confirm these exact bytes.
+        # Everything else still goes through the watcher's normal settling window.
+        if not self.build(fingerprints, mask_corner, fingerprints=fingerprints, saved=saved, restore_only=True):
+            return False
+        watcher.stable = fingerprints
+        return True
 
     def open_project(self, folder):
         folder = folder.resolve()
@@ -215,6 +257,7 @@ class Workspace:
     def watch(self, mask_corner):
         watcher = FolderWatcher(self.folder, IMAGE_TYPES) if self.folder else None
         saved = None
+        restore_attempt = None
         just_created = False
         if watcher:
             print(f"Watching {self.folder}", flush=True)
@@ -228,6 +271,8 @@ class Workspace:
             mask_corner = saved.layout.mask_corner if saved else (0, 0)
         if watcher or self.activity.busy:
             self.activity = Activity(bool(saved), "Opening project" if saved else "")
+        if self._restore_before_watching(watcher, saved, mask_corner):
+            saved = None
         while True:
             try:
                 target, saved_project, just_created = self.open_requests.get_nowait()
@@ -241,11 +286,14 @@ class Workspace:
                 self.project_writable = True
                 self.project_status = {"status": "waiting", "path": str(self.project_path)}
                 saved = saved_project
+                restore_attempt = None
                 mask_corner = saved.layout.mask_corner
                 watcher = FolderWatcher(folder, IMAGE_TYPES)
                 with self.folder_lock:
                     self.target = target
                 print(f"Watching {folder}", flush=True)
+                if self._restore_before_watching(watcher, saved, mask_corner):
+                    saved = None
             if watcher:
                 waiting = f"Waiting for {watcher.folder.name}"
                 try:
@@ -254,24 +302,30 @@ class Workspace:
                 except OSError:
                     self.activity = Activity(False, waiting)
                 else:
-                    if saved and not watcher.pending:
-                        order = dict.fromkeys((*saved.inputs, *watcher.stable))
-                        update = {path: watcher.stable[path] for path in order if path in watcher.stable}
-                        watcher.stable = update
-                    if update is not None and not (saved and watcher.pending):
-                        self.build(update, mask_corner, fingerprints=update, saved=saved,
-                                   just_created=just_created)
+                    if saved:
+                        update = None
+                        if not watcher.pending and watcher.stable != restore_attempt:
+                            order = dict.fromkeys((*saved.inputs, *watcher.stable))
+                            stable = {path: watcher.stable[path] for path in order if path in watcher.stable}
+                            watcher.stable = restore_attempt = stable
+                            if saved.source_paths and not any(path in stable for path in saved.source_paths):
+                                self.activity = Activity(False, "Waiting for the original screenshots to reopen the saved layout.")
+                            else:
+                                update = stable
+                    if update is not None and self.build(update, mask_corner, fingerprints=update,
+                                                         saved=saved, just_created=just_created):
                         saved = None
                         just_created = False
-                    elif self.activity.message == waiting:
+                    elif update is None and self.activity.message == waiting:
                         self.activity = Activity(bool(saved), "Opening project" if saved else "")
             sleep(0.45)
 
-    def status(self):
+    def status(self, known_revision=None, known_project=None):
         snapshots = self.snapshots
         activity = self.activity
         target = self.target
         info = {"busy": activity.busy, "message": activity.message, "export": self.exports.status,
+                "rectangle": self.exports.rectangle,
                 "project": self.project_status,
                 "image_cache": {"decoded": self.images.decoded.info(), "matching": self.images.features.info()},
                 "watching": target.folder.name if target else None,
@@ -279,10 +333,11 @@ class Workspace:
         if activity.busy:
             info["progress"] = {"phase": activity.message, "files": activity.files,
                                 "completed": activity.completed, "total": activity.total}
-        if snapshots:
+        if snapshots and snapshots[0].project_id == info["project_id"]:
             latest = snapshots[0]
+            layout = {} if (latest.revision, latest.project_id) == (known_revision, known_project) else latest.state
             return {"status": "ready" if latest.preview else "empty",
-                    "revision": latest.revision, **latest.state, **info}
+                    "revision": latest.revision, **layout, **info}
         if activity.busy:
             return {"status": "building", **info}
         return {"status": "error" if activity.message and not self.folder else "empty", **info}
@@ -294,7 +349,7 @@ def handler(workspace):
 
     class Handler(BaseHTTPRequestHandler):
         def log_request(self, code="-", size="-"):
-            if self.path != "/api/state" or code != HTTPStatus.OK:
+            if self.path.partition("?")[0] != "/api/state" or code != HTTPStatus.OK:
                 super().log_request(code, size)
 
         def _headers(self, status, type_, length, filename):
@@ -317,16 +372,22 @@ def handler(workspace):
         def _json(self, data, status=HTTPStatus.OK):
             self._send(status, "application/json", json.dumps(data).encode())
 
+        def _local_request(self):
+            """Refuse requests from other sites, including DNS-rebinding pages."""
+            host = self.headers.get("Host")
+            allowed = (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")
+            if (host not in allowed or self.headers.get("Origin") not in (None, f"http://{host}") or
+                    self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
+                self._json({"message": "Use the local MapTile page for project actions."}, HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
         def do_POST(self):
-            if self.path not in ("/api/export", "/api/open", "/api/new", "/api/finder", "/api/import"):
+            if self.path not in ("/api/export", "/api/export/rectangle", "/api/open", "/api/new", "/api/finder", "/api/import"):
                 self._json({"message": "Page not found."}, HTTPStatus.NOT_FOUND)
                 return
-            if self.path != "/api/export":
-                host = self.headers.get("Host")
-                if (host not in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}") or
-                        self.headers.get("Origin") not in (None, f"http://{host}")):
-                    self._json({"message": "Use the local MapTile page for project actions."}, HTTPStatus.FORBIDDEN)
-                    return
+            if not self._local_request():
+                return
             if self.path == "/api/import":
                 self._import_files()
                 return
@@ -382,7 +443,22 @@ def handler(workspace):
                 self._json({"message": "This mosaic revision is unavailable. Export the current mosaic."},
                            HTTPStatus.CONFLICT)
                 return
-            if not workspace.exports.start(snapshot.mosaic, revision):
+            if self.path == "/api/export/rectangle":
+                if workspace.exports.analyze_rectangle(snapshot.mosaic, revision):
+                    self._json(workspace.exports.rectangle, HTTPStatus.ACCEPTED)
+                else:
+                    self._json({"message": "Another rectangle preview is still running."}, HTTPStatus.CONFLICT)
+                return
+            mode = request.get("mode", FULL_MOSAIC)
+            if mode not in (FULL_MOSAIC, CLEAN_RECTANGLE):
+                self._json({"message": "Choose an export mode."}, HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                started = workspace.exports.start(snapshot.mosaic, revision, mode)
+            except ValueError as error:
+                self._json({"message": str(error)}, HTTPStatus.CONFLICT)
+                return
+            if not started:
                 self._json({"message": "An export is already running."}, HTTPStatus.CONFLICT)
                 return
             self._json(workspace.exports.status, HTTPStatus.ACCEPTED)
@@ -427,13 +503,16 @@ def handler(workspace):
                     pass
 
         def do_GET(self):
+            if not self._local_request():
+                return
             url = urlsplit(self.path)
             if url.path in static:
                 mime, content = static[url.path]
                 self._send(HTTPStatus.OK, mime, content)
                 return
             if url.path == "/api/state":
-                self._json(workspace.status())
+                params = parse_qs(url.query)
+                self._json(workspace.status(params.get("revision", [None])[0], params.get("project_id", [None])[0]))
                 return
             if url.path.startswith("/api/export/"):
                 self._export_file(url.path)
@@ -481,12 +560,15 @@ def main():
     one_shot = parser.add_mutually_exclusive_group()
     one_shot.add_argument("--crop", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"))
     one_shot.add_argument("--export", action="store_true", help="Save a full mosaic and exit.")
+    parser.add_argument("--clean-rectangle", action="store_true", help="With --export, keep the largest fully covered rectangle.")
     parser.add_argument("--output", type=Path, help="Destination PNG for --crop.")
     parser.add_argument("--exports-dir", type=Path, default=Path("exports"),
                         help="Folder for exported mosaic bundles.")
     args = parser.parse_args()
     if bool(args.crop) != bool(args.output):
         parser.error("--crop and --output must be supplied together")
+    if args.clean_rectangle and not args.export:
+        parser.error("--clean-rectangle requires --export")
     if args.no_project and (args.inputs or args.crop or args.export):
         parser.error("--no-project opens the viewer without inputs")
     if not args.inputs and (args.batch or args.crop or args.export):
@@ -495,23 +577,34 @@ def main():
     if mask_corner is not None and min(mask_corner) < 0:
         parser.error("--mask-corner dimensions must be nonnegative")
     inputs = args.inputs
-    folder = inputs[0].resolve() if not args.batch and len(inputs) == 1 and inputs[0].is_dir() else None
+    single_folder = inputs[0].resolve() if len(inputs) == 1 and inputs[0].is_dir() else None
+    folder = None if args.batch else single_folder
     if args.export:
-        mosaic = Mosaic(list_images(inputs), mask_corner or (0, 0), progress=print)
-
         def report(message, done=0, total=0):
             if done == total or done % 50 == 0:
                 print(f"{message} {done}/{total}" if total else message, flush=True)
 
-        print(export_mosaic(mosaic, args.exports_dir, revision=uuid4().hex, progress=report))
+        try:
+            mosaic, revision = command_mosaic(list_images(inputs), single_folder, mask_corner)
+            rectangle = None
+            if args.clean_rectangle:
+                rectangle = find_clean_rectangle(mosaic, lambda done, total: report("Finding the clean rectangle", done, total))
+            print(export_mosaic(mosaic, args.exports_dir, revision=revision, progress=report, rectangle=rectangle))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"MapTile: {error}\n")
         return
     if args.crop:
         paths = list_images(inputs)
         destination = args.output.resolve()
+        if destination.name.casefold() in SAVED_FILES:
+            parser.error("--output must be separate from saved project files")
         if any(source.resolve() == destination for source in paths):
             parser.error("--output must be separate from the input screenshots")
-        mosaic = Mosaic(paths, mask_corner or (0, 0), progress=print)
-        content = mosaic.crop(*args.crop)
+        try:
+            mosaic, _ = command_mosaic(paths, single_folder, mask_corner)
+            content = mosaic.crop(*args.crop)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"MapTile: {error}\n")
         temporary_path = None
         try:
             with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:

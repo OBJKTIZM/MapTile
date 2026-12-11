@@ -64,7 +64,7 @@ Finish this stage with a repeatable registration and crop command, documented re
 
 ## Stage 2 — Incremental project engine
 
-MapTile automatically saves each completed watched-folder layout to `.map-scan.json`. The saved layout, source hashes, and cached matching evidence are reused on restart. A controlled bridge test verified that a resumed project can place a previously pending source when a new screenshot arrives.
+MapTile automatically saves each completed watched-folder layout to `.maptile.json`. The saved layout, source hashes, and cached matching evidence are reused on restart. A controlled bridge test verified that a resumed project can place a previously pending source when a new screenshot arrives.
 
 - Define a versioned project state format with source hashes, file paths, masks, pairwise match evidence, and automatic placements.
 - Keep one stable project coordinate frame. Support negative coordinates and separate groups with unknown relative positions.

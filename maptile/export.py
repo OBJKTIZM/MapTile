@@ -14,6 +14,7 @@ from warnings import catch_warnings, simplefilter
 import numpy as np
 from PIL.TiffImagePlugin import ImageFileDirectory_v2
 
+from .coverage import find_clean_rectangle
 from .project import RENDER_TILE_SIZE as TILE_SIZE, is_whole_pixel_shift
 
 MOSAIC_FILE = "mosaic.tif"
@@ -21,6 +22,8 @@ MASK_FILE = "coverage.tif"
 MANIFEST_FILE = "manifest.json"
 EXPORT_FILES = {MOSAIC_FILE: "image/tiff", MASK_FILE: "image/tiff", MANIFEST_FILE: "application/json"}
 EXPORT_ID = re.compile(r"mosaic-\d{8}T\d{6}Z-[0-9a-f]{8}")
+FULL_MOSAIC = "full"
+CLEAN_RECTANGLE = "clean-rectangle"
 
 
 class ExportQueue:
@@ -29,32 +32,64 @@ class ExportQueue:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.status = {"status": "idle"}
+        self.rectangle = {"status": "idle"}
+        self._selection = None
         self._lock = Lock()
 
-    def start(self, mosaic, revision):
+    def analyze_rectangle(self, mosaic, revision):
+        with self._lock:
+            if self.rectangle.get("revision") == revision and self.rectangle["status"] in ("running", "ready"):
+                return True
+            if self.rectangle["status"] == "running":
+                return False
+            self.rectangle = {"status": "running", "revision": revision}
+            self._selection = None
+        Thread(target=self._find_rectangle, args=(mosaic, revision), name="clean-rectangle", daemon=True).start()
+        return True
+
+    def _find_rectangle(self, mosaic, revision):
+        def report(done, total):
+            self.rectangle = {"status": "running", "revision": revision, "completed": done, "total": total}
+
+        try:
+            selection = find_clean_rectangle(mosaic, report)
+        except Exception as error:
+            self.rectangle = {"status": "failed", "revision": revision, "message": str(error)}
+            return
+        with self._lock:
+            self._selection = selection
+            self.rectangle = {"status": "ready", "revision": revision, "bounds": selection.bounds,
+                              "pixels": selection.pixels, "covered_pixels": selection.covered_pixels}
+
+    def start(self, mosaic, revision, mode=FULL_MOSAIC):
         with self._lock:
             if self.status["status"] == "running":
                 return False
-            self.status = {"status": "running", "message": "Starting export", "revision": revision}
-        Thread(target=self._run, args=(mosaic, revision), name="mosaic-export").start()
+            selection = None
+            if mode == CLEAN_RECTANGLE:
+                if self.rectangle.get("revision") != revision or self.rectangle["status"] != "ready":
+                    raise ValueError("Preview the clean rectangle for this mosaic before exporting.")
+                selection = self._selection
+            self.status = {"status": "running", "message": "Starting export", "revision": revision, "mode": mode}
+        Thread(target=self._run, args=(mosaic, revision, mode, selection), name="mosaic-export").start()
         return True
 
-    def _run(self, mosaic, revision):
+    def _run(self, mosaic, revision, mode, selection):
         def report(message, done=0, total=0):
             self.status = {"status": "running", "message": message, "completed": done,
-                           "total": total, "revision": revision}
+                           "total": total, "revision": revision, "mode": mode}
             if done == total or done % 50 == 0:
                 print(f"{message} {done}/{total}" if total else message, flush=True)
 
         try:
-            target = export_mosaic(mosaic, self.directory, revision, report)
+            target = export_mosaic(mosaic, self.directory, revision, report, rectangle=selection)
             files = [{"name": name, "bytes": (target / name).stat().st_size} for name in EXPORT_FILES]
         except Exception as error:
-            self.status = {"status": "failed", "message": str(error)}
+            self.status = {"status": "failed", "message": str(error), "revision": revision, "mode": mode}
             print(f"Could not export mosaic: {error}", flush=True)
             return
         self.status = {"status": "saved", "id": target.name, "folder": str(target),
-                       "files": files, "revision": revision}
+                       "files": files, "revision": revision, "mode": mode}
         print(f"Saved mosaic to {target}", flush=True)
 
     def file(self, export_id, name):
@@ -75,8 +110,8 @@ def _tiff_options(width, height, bands):
             "BIGTIFF": bigtiff}
 
 
-def _manifest(mosaic, revision, destination, created, coverage_pixels, contributors, overviews):
-    left, top, right, bottom = mosaic.bounds
+def _manifest(mosaic, bounds, revision, destination, created, coverage_pixels, contributors, overviews, rectangle):
+    left, top, right, bottom = bounds
     sources = []
     for index, source in enumerate(mosaic.sources):
         mapping = mosaic.placements.get(index)
@@ -86,7 +121,7 @@ def _manifest(mosaic, revision, destination, created, coverage_pixels, contribut
                         "source_to_project": mapping.tolist() if mapping is not None else None,
                         "contributes_pixels": index in contributors,
                         "resampled": not is_whole_pixel_shift(mapping) if mapping is not None else False})
-    return {
+    manifest = {
         "schema_version": 1,
         "export_id": destination.name,
         "created_at": created.isoformat(),
@@ -98,7 +133,7 @@ def _manifest(mosaic, revision, destination, created, coverage_pixels, contribut
                   "compression": "DEFLATE (lossless)", "overview_factors": overviews,
                   "overview_resampling": "nearest"},
         "coordinates": {"axes": {"x": "right", "y": "down"}, "units": "pixels",
-                        "project_bounds": list(mosaic.bounds), "export_origin_in_project": [left, top],
+                        "project_bounds": list(bounds), "export_origin_in_project": [left, top],
                         "bounds_convention": "left and top inclusive, right and bottom exclusive",
                         "source_transform_convention": "source pixel centers to project pixel centers",
                         "crs": None},
@@ -113,10 +148,15 @@ def _manifest(mosaic, revision, destination, created, coverage_pixels, contribut
                       "refinement": mosaic.refinement,
                       "flagged_joins": mosaic.state()["review"], "skipped_inputs": mosaic.skipped},
     }
+    if rectangle:
+        manifest["selection"] = {"mode": CLEAN_RECTANGLE, "source_mosaic_bounds": list(mosaic.bounds),
+                                 "source_covered_pixels": rectangle.covered_pixels,
+                                 "retained_coverage_fraction": rectangle.pixels / rectangle.covered_pixels}
+    return manifest
 
 
-def _render_box(mosaic, window):
-    left, top, _, _ = mosaic.bounds
+def _render_box(mosaic, bounds, window):
+    left, top, _, _ = bounds
     x, y = left + int(window.col_off), top + int(window.row_off)
     return mosaic.render_region((x, y, x + int(window.width), y + int(window.height)))
 
@@ -134,8 +174,8 @@ def _tiff_tile_size(path):
         return directory.get(322), directory.get(323)
 
 
-def _verify(mosaic, master, coverage, overviews, export_id, Window):
-    left, top, right, bottom = mosaic.bounds
+def _verify(mosaic, bounds, master, coverage, overviews, export_id, Window):
+    left, top, right, bottom = bounds
     width, height = right - left, bottom - top
     stored_overviews = master.overviews(1)
     for dataset, bands in ((master, 3), (coverage, 1)):
@@ -145,7 +185,7 @@ def _verify(mosaic, master, coverage, overviews, export_id, Window):
             raise ValueError("The TIFF is missing its tile layout.")
         if dataset.compression is None or dataset.compression.value.lower() != "deflate":
             raise ValueError("The TIFF does not use lossless DEFLATE.")
-        if dataset.crs is not None or dataset.tags().get("MAP_SCAN_EXPORT_ID") != export_id:
+        if dataset.crs is not None or dataset.tags().get("MAPTILE_EXPORT_ID") != export_id:
             raise ValueError("The TIFF metadata does not match the export.")
         if dataset.overviews(1) != stored_overviews or len(stored_overviews) != len(overviews):
             raise ValueError("The TIFF overview levels do not match the export.")
@@ -159,7 +199,7 @@ def _verify(mosaic, master, coverage, overviews, export_id, Window):
     windows = (Window(cx, cy, min(17, width - cx), min(17, height - cy)),
                Window(max(0, width - 17), max(0, height - 17), min(17, width), min(17, height)))
     for window in windows:
-        expected, _ = _render_box(mosaic, window)
+        expected, _ = _render_box(mosaic, bounds, window)
         rgba = np.asarray(expected)
         if not np.array_equal(np.moveaxis(master.read(window=window), 0, -1), rgba[:, :, :3]):
             raise ValueError("Reading a TIFF window returned different image pixels.")
@@ -168,7 +208,8 @@ def _verify(mosaic, master, coverage, overviews, export_id, Window):
     return stored_overviews
 
 
-def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _done=0, _total=0: None):
+def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _done=0, _total=0: None, *,
+                  rectangle=None):
     """Render, verify, and publish a full-resolution asset folder."""
     if not mosaic.bounds:
         raise ValueError("There are no placed screenshots to export.")
@@ -185,7 +226,13 @@ def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _d
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / export_id
-    left, top, right, bottom = mosaic.bounds
+    bounds = rectangle.bounds if rectangle else mosaic.bounds
+    left, top, right, bottom = bounds
+    if rectangle:
+        ml, mt, mr, mb = mosaic.bounds
+        if not (ml <= left < right <= mr and mt <= top < bottom <= mb and
+                rectangle.pixels <= rectangle.covered_pixels <= (mr - ml) * (mb - mt)):
+            raise ValueError("The clean rectangle does not match the mosaic.")
     width, height = right - left, bottom - top
     overviews = [factor for factor in (2, 4, 8, 16) if min(width, height) >= factor * 16]
     color = {"SOURCE_ICC_PROFILE": b64encode(mosaic.profile).decode("ascii")} if mosaic.profile else {}
@@ -204,15 +251,17 @@ def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _d
                                 photometric="RGB", predictor=2, **color) as master,
                   rasterio.open(coverage_path, "w", **_tiff_options(width, height, 1)) as coverage):
                 for done, (_, window) in enumerate(master.block_windows(1), 1):
-                    rendered, used = _render_box(mosaic, window)
+                    rendered, used = _render_box(mosaic, bounds, window)
                     rgba = np.asarray(rendered)
                     master.write(np.moveaxis(rgba[:, :, :3], -1, 0), window=window)
                     coverage.write(rgba[:, :, 3], 1, window=window)
-                    valid_pixels += int(np.count_nonzero(rgba[:, :, 3]))
+                    valid_pixels += int(np.count_nonzero(rgba[:, :, 3] == 255))
                     contributors.update(used)
                     progress("Writing TIFF tiles", done, total)
                 for dataset in (master, coverage):
-                    dataset.update_tags(MAP_SCAN_EXPORT_ID=export_id, TIFFTAG_SOFTWARE="MapTile")
+                    dataset.update_tags(MAPTILE_EXPORT_ID=export_id, TIFFTAG_SOFTWARE="MapTile")
+            if rectangle and valid_pixels != width * height:
+                raise ValueError("The clean rectangle contains uncovered pixels.")
             if overviews:
                 progress("Building zoom overviews")
                 for path in (master_path, coverage_path):
@@ -220,9 +269,10 @@ def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _d
                         dataset.build_overviews(overviews, Resampling.nearest)
             progress("Verifying exported files")
             with rasterio.open(master_path) as master, rasterio.open(coverage_path) as coverage:
-                stored_overviews = _verify(mosaic, master, coverage, overviews, export_id, Window)
+                stored_overviews = _verify(mosaic, bounds, master, coverage, overviews, export_id, Window)
 
-        manifest = _manifest(mosaic, revision, target, created, valid_pixels, contributors, stored_overviews)
+        manifest = _manifest(mosaic, bounds, revision, target, created, valid_pixels, contributors,
+                             stored_overviews, rectangle)
         (staging / MANIFEST_FILE).write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         staging.rename(target)
     return target

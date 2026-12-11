@@ -10,6 +10,9 @@ __pycache__/
 /test-images/
 /samples/
 /exports/
+.maptile.json
+.maptile.preview
+.maptile-*
 .map-scan.json
 .map-scan.preview
 .map-scan-*

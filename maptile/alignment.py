@@ -47,8 +47,8 @@ class RegistrationImage:
                 (max(1, round(width / scale)), max(1, round(height / scale))), Image.Resampling.LANCZOS)
             return np.asarray(thumb, dtype=np.uint8 if scale == 8 else np.float32)
 
-        return self.images.features.get(("reduced", self.source.cache_key, scale), load,
-                                        lambda array: array.nbytes)
+        cache = self.images.thumbnails if scale == 8 else self.images.features
+        return cache.get(("reduced", self.source.cache_key, scale), load, lambda array: array.nbytes)
 
     @property
     def spectrum(self):
@@ -256,6 +256,13 @@ def _consensus(points):
     return model, int(best.sum()), ambiguous
 
 
+def _window_sums(array, shape):
+    """Sum every window of the given shape in a float64 array."""
+    h, w = shape
+    integral = np.pad(array, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    return integral[h:, w:] - integral[:-h, w:] - integral[h:, :-w] + integral[:-h, :-w]
+
+
 def _native_matches(first, second, seed):
     a, b = first.native, second.native
     height, width = a.shape
@@ -316,13 +323,14 @@ def _native_matches(first, second, seed):
         if strength < 5 * 2 * half:
             continue
         neighborhood = b[by - half - radius:by + half + radius,
-                         bx - half - radius:bx + half + radius]
+                         bx - half - radius:bx + half + radius].astype(np.float64)
+        # Window sums come from integral images; one contiguous tensordot gives the correlation.
         windows = np.lib.stride_tricks.sliding_window_view(neighborhood, ref.shape)
         count = ref.size
-        totals = windows.sum(axis=(-2, -1), dtype=np.float64)
-        squares = np.einsum("ijkl,ijkl->ij", windows, windows, dtype=np.float64)
+        totals = _window_sums(neighborhood, ref.shape)
+        squares = _window_sums(neighborhood * neighborhood, ref.shape)
         norms = np.sqrt(np.maximum(squares - totals * totals / count, 1))
-        scores = np.einsum("ijkl,kl->ij", windows, ref, dtype=np.float64) / (norms * strength)
+        scores = np.tensordot(windows, ref.astype(np.float64), ([2, 3], [0, 1])) / (norms * strength)
         iy, ix = np.unravel_index(scores.argmax(), scores.shape)
         if not (0 < ix < 2 * radius and 0 < iy < 2 * radius and scores[iy, ix] >= 0.9):
             continue

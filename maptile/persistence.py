@@ -14,8 +14,12 @@ import numpy as np
 from .alignment import Candidate
 from .project import IMAGE_TYPES, LayoutHistory
 
-PROJECT_FILE = ".map-scan.json"
-PREVIEW_FILE = ".map-scan.preview"
+PROJECT_FILE = ".maptile.json"
+PREVIEW_FILE = ".maptile.preview"
+# Projects saved before the MapTile rename. They are read once and replaced on the next save.
+LEGACY_PROJECT_FILE = ".map-scan.json"
+LEGACY_PREVIEW_FILE = ".map-scan.preview"
+SAVED_FILES = (PROJECT_FILE, PREVIEW_FILE, LEGACY_PROJECT_FILE, LEGACY_PREVIEW_FILE)
 SCHEMA_VERSION = 1
 HASH = re.compile(r"[a-f0-9]{64}")
 REVISION = re.compile(r"[a-f0-9]{32}")
@@ -77,7 +81,13 @@ def read_project(path):
     try:
         contents = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return None
+        if path.name != PROJECT_FILE:
+            return None
+        path = path.with_name(LEGACY_PROJECT_FILE)
+        try:
+            contents = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
     try:
         record = json.loads(contents)
         if record["schema_version"] != SCHEMA_VERSION:
@@ -143,7 +153,7 @@ def write_project(path, revision, inputs, source_paths, history):
     }
     pending = None
     try:
-        with NamedTemporaryFile(mode="w", dir=path.parent, prefix=".map-scan-", suffix=".tmp",
+        with NamedTemporaryFile(mode="w", dir=path.parent, prefix=".maptile-", suffix=".tmp",
                                 encoding="utf-8", delete=False) as stream:
             pending = Path(stream.name)
             json.dump(record, stream, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -151,6 +161,8 @@ def write_project(path, revision, inputs, source_paths, history):
             stream.flush()
             fsync(stream.fileno())
         pending.replace(path)
+        if path.name == PROJECT_FILE:
+            path.with_name(LEGACY_PROJECT_FILE).unlink(missing_ok=True)
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
@@ -158,9 +170,13 @@ def write_project(path, revision, inputs, source_paths, history):
 
 
 def read_preview(folder, revision):
-    try:
-        content = (folder / PREVIEW_FILE).read_bytes()
-    except OSError:
+    for name in (PREVIEW_FILE, LEGACY_PREVIEW_FILE):
+        try:
+            content = (folder / name).read_bytes()
+            break
+        except OSError:
+            continue
+    else:
         return None
     png = content[64:]
     if content[:32] == revision.encode("ascii") and content[32:64] == sha256(png).digest() and png:
@@ -171,11 +187,12 @@ def read_preview(folder, revision):
 def write_preview(folder, revision, png):
     pending = None
     try:
-        with NamedTemporaryFile(dir=folder, prefix=".map-scan-preview-", delete=False) as stream:
+        with NamedTemporaryFile(dir=folder, prefix=".maptile-preview-", delete=False) as stream:
             pending = Path(stream.name)
             stream.write(revision.encode("ascii") + sha256(png).digest())
             stream.write(png)
         pending.replace(folder / PREVIEW_FILE)
+        (folder / LEGACY_PREVIEW_FILE).unlink(missing_ok=True)
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)

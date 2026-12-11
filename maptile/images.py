@@ -106,6 +106,9 @@ class SourceImages:
     def __init__(self, decoded_bytes=256 * MIB, feature_bytes=320 * MIB):
         self.decoded = ImageCache(decoded_bytes)
         self.features = ImageCache(feature_bytes)
+        # The 1/8-scale screening thumbnails stay apart from the large features, so a busy
+        # feature cache never forces a full decode just to rebuild a thumbnail.
+        self.thumbnails = ImageCache(64 * MIB)
         self._backings = WeakValueDictionary()
         self._decoding = BoundedSemaphore(2)
 
@@ -197,6 +200,9 @@ class SourceImages:
                                 lambda mask: mask.width * mask.height)
 
     def gray(self, source):
-        return self.decoded.get(("gray", source.cache_key),
-                                lambda: np.asarray(self.rgba(source).convert("L")),
-                                lambda array: array.nbytes)
+        # Decode without caching the RGBA copy: alignment needs one byte per pixel, not four.
+        def load():
+            with self._decoding, Image.open(source.backing.path) as opened:
+                return np.asarray(ImageOps.exif_transpose(opened).convert("RGBA").convert("L"))
+
+        return self.decoded.get(("gray", source.cache_key), load, lambda array: array.nbytes)

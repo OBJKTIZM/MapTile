@@ -315,6 +315,10 @@ function sendScreenshots(files, target) {
 function queueImport(batch, target) {
   imports = imports.then(async () => {
     const { files, skipped } = batch;
+    if (target !== projectId) {
+      showImportStatus("The project changed before these screenshots were imported. Drop them again.");
+      return;
+    }
     showImportStatus("Importing " + screenshotCount(files.length) + "…");
     importProgress.removeAttribute("value");
     importProgress.hidden = false;
@@ -513,25 +517,96 @@ cropDialog.addEventListener("close", () => {
 
 const exportButton = element("export-button");
 const exportDialog = element("export-dialog");
+const exportModes = element("export-modes");
+const exportSubmit = element("export-submit");
+const exportOverview = element("export-overview");
+const cleanMode = "clean-rectangle";
+const pixelCount = new Intl.NumberFormat();
+let rectangleState = { status: "idle" };
+let rectangleRequest;
+let rectangleError;
+let submittingExport = false;
 
-function showExport(report) {
-  exportState = report;
+function selectedExportMode() {
+  return exportModes.querySelector("input:checked").value;
+}
+
+function drawExportOverview(selection, area) {
+  const key = JSON.stringify([preview.src, selection?.bounds]);
+  if (exportOverview.dataset.layout === key) return;
+  exportOverview.dataset.layout = key;
+  const scale = Math.min(1, 860 / Math.max(preview.naturalWidth, preview.naturalHeight));
+  const width = Math.max(1, Math.round(preview.naturalWidth * scale));
+  const height = Math.max(1, Math.round(preview.naturalHeight * scale));
+  exportOverview.width = width;
+  exportOverview.height = height;
+  const context = exportOverview.getContext("2d");
+  context.drawImage(preview, 0, 0, width, height);
+  if (selection) {
+    const [left, top, right, bottom] = selection.bounds;
+    const x = (left - area.left) * width / area.width;
+    const y = (top - area.top) * height / area.height;
+    const selectedWidth = (right - left) * width / area.width;
+    const selectedHeight = (bottom - top) * height / area.height;
+    context.beginPath();
+    context.rect(0, 0, width, height);
+    context.rect(x, y, selectedWidth, selectedHeight);
+    context.fillStyle = "#08080899";
+    context.fill("evenodd");
+    context.strokeStyle = "#fff";
+    context.lineWidth = 2;
+    context.strokeRect(x, y, selectedWidth, selectedHeight);
+  }
+}
+
+function updateExportDialog() {
+  const report = exportState;
   const { status, message, total, completed } = report;
   const saved = status === "saved";
   const running = status === "running";
   exportButton.disabled = !state && !saved && !running;
-  exportButton.title = running ? "Show export progress" : "Export the whole mosaic";
+  exportButton.title = running ? "Show export progress" : "Export a full-resolution TIFF";
   if (!exportDialog.open) return;
+
+  const mode = selectedExportMode();
+  const clean = mode === cleanMode;
+  const current = rectangleState.revision === state?.revision ? rectangleState : null;
+  const selection = clean && current?.status === "ready" ? current : null;
+  const exportMatches = report.revision === state?.revision && (report.mode || "full") === mode;
+  const analysisError = clean && (current?.status === "failed" ? current.message : rectangleError);
   const text = element("export-status");
+  const summary = element("export-summary");
   const progress = element("export-progress");
   const folder = element("export-folder");
   const files = element("export-files");
-  text.textContent = saved ? "Full-resolution mosaic saved" :
-    (message || "Preparing export") + (total ? " " + completed + "/" + total : "");
-  progress.hidden = !running;
-  if (total) {
-    progress.max = total;
-    progress.value = completed;
+  const analyzing = clean && state && !selection && !analysisError;
+
+  exportModes.hidden = !state;
+  exportModes.disabled = running || submittingExport;
+  exportSubmit.hidden = !state;
+  exportSubmit.disabled = !state || running || submittingExport || (clean && !selection) || (saved && exportMatches);
+  exportSubmit.querySelector("span").textContent = saved && exportMatches ? "Exported" : "Export TIFF";
+  exportOverview.hidden = !state || !clean;
+  summary.hidden = !state;
+  if (state) {
+    const area = dimensions();
+    const size = (width, height) => pixelCount.format(width) + " × " + pixelCount.format(height) + " px";
+    summary.textContent = clean ? (analysisError || "Finding the largest gap-free rectangle…") :
+      size(area.width, area.height) + " · All covered pixels";
+    if (clean) drawExportOverview(selection, area);
+    if (selection) {
+      const [left, top, right, bottom] = selection.bounds;
+      summary.textContent = size(right - left, bottom - top) + " · " +
+        (100 * selection.pixels / selection.covered_pixels).toFixed(1) + "% of covered imagery";
+    }
+  }
+  text.textContent = saved ? (report.mode === cleanMode ? "Clean rectangle saved" : "Full mosaic saved") :
+    (message || "") + (total ? " " + completed + "/" + total : "");
+  progress.hidden = !running && !analyzing;
+  const activeProgress = running ? report : (analyzing ? current : null);
+  if (activeProgress?.total) {
+    progress.max = activeProgress.total;
+    progress.value = activeProgress.completed;
   } else {
     progress.removeAttribute("value");
   }
@@ -555,23 +630,67 @@ function showExport(report) {
   }
 }
 
-exportButton.onclick = async () => {
+async function requestRectangle() {
+  if (!exportDialog.open || !state || selectedExportMode() !== cleanMode || rectangleRequest || rectangleError ||
+      exportState.status === "running" || rectangleState.status === "running" || rectangleState.revision === state.revision) return;
+  rectangleRequest = state.revision;
+  try {
+    const reply = await fetch("/api/export/rectangle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: rectangleRequest }),
+    });
+    const result = await reply.json();
+    if (reply.ok) rectangleState = result;
+    else if (reply.status !== 409) rectangleError = result.message;
+  } catch {
+    rectangleError = "Could not calculate the clean rectangle.";
+  } finally {
+    rectangleRequest = null;
+    updateExportDialog();
+  }
+}
+
+function showExport(report, rectangle = rectangleState) {
+  exportState = report;
+  rectangleState = rectangle;
+  updateExportDialog();
+  requestRectangle();
+}
+
+exportButton.onclick = () => {
+  exportModes.querySelector('input[value="full"]').checked = true;
+  rectangleError = null;
   exportDialog.showModal();
-  showExport(exportState);
-  if (!state || exportState.status === "running" ||
-      (exportState.status === "saved" && exportState.revision === state.revision)) return;
+  updateExportDialog();
+};
+
+exportModes.onchange = () => {
+  rectangleError = null;
+  if (rectangleState.status === "failed") rectangleState = { status: "idle" };
+  updateExportDialog();
+  requestRectangle();
+};
+
+exportSubmit.onclick = async () => {
+  if (!state || exportSubmit.disabled) return;
   const revision = state.revision;
-  showExport({ status: "running", message: "Starting export", revision });
+  const mode = selectedExportMode();
+  submittingExport = true;
+  showExport({ status: "running", message: "Starting export", revision, mode });
   try {
     const reply = await fetch("/api/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ revision }),
+      body: JSON.stringify({ revision, mode }),
     });
     const status = await reply.json();
     showExport(reply.ok ? status : { status: "failed", message: status.message });
   } catch {
     showExport({ status: "failed", message: "Could not reach MapTile." });
+  } finally {
+    submittingExport = false;
+    updateExportDialog();
   }
 };
 
@@ -678,7 +797,9 @@ function showStatus(result) {
     name.title = project?.path || label;
   }
   process.dataset.saveError = project?.status === "error";
-  const corrected = result.joins?.some((join) => join.used && join.model !== "Shift");
+  const sameLayout = result.revision === state?.revision && result.project_id === state?.project_id;
+  const joins = result.joins ?? (sameLayout ? state?.joins : undefined);
+  const corrected = joins?.some((join) => join.used && join.model !== "Shift");
   process.title = [result.watching && "Watching " + result.watching, project?.message || project?.path,
     corrected && "Some placements use resampling"]
     .filter(Boolean).join(" · ");
@@ -697,7 +818,7 @@ function showStatus(result) {
       progress.removeAttribute("value");
       if (files) label += " · " + files + " screenshots";
     }
-  } else if (!label && result.status === "ready" && state?.revision === result.revision) {
+  } else if (!label && result.status === "ready" && sameLayout) {
     const area = dimensions();
     const placed = state.sources.filter((source) => source.placed).length;
     label = placed + " placed · " + area.width + " × " + area.height + " px";
@@ -774,7 +895,12 @@ function showEmpty(result) {
 
 async function poll() {
   try {
-    const response = await fetch("/api/state");
+    const query = new URLSearchParams();
+    if (state) {
+      query.set("revision", state.revision);
+      if (state.project_id) query.set("project_id", state.project_id);
+    }
+    const response = await fetch(query.size ? "/api/state?" + query : "/api/state");
     if (!response.ok) throw new Error("Could not reach the MapTile server.");
     const result = await response.json();
     projectId = result.project_id;
@@ -782,17 +908,18 @@ async function poll() {
     finderButton.disabled = !projectId || Boolean(nextProjectId);
     importWhenReady();
     if (result.status === "ready") {
-      if ((result.revision !== state?.revision || result.project?.path !== state?.project?.path) && !dragging) {
+      if ((result.revision !== state?.revision || result.project_id !== state?.project_id) && !dragging) {
         const nextPreview = new Image();
         nextPreview.src = "/api/preview?" + new URLSearchParams({ revision: result.revision });
         await nextPreview.decode();
         if (!dragging) applyMosaic(result, nextPreview);
       }
-    } else if (!state || result.status === "empty") {
+    } else if (!state || result.status === "empty" || result.project_id !== state.project_id) {
+      // A different project is opening: clear the old mosaic so it cannot be cropped, exported, or dropped onto.
       showEmpty(result);
     }
     showStatus(result);
-    if (result.export) showExport(result.export);
+    if (result.export) showExport(result.export, result.rectangle);
   } catch {
     const result = { status: "error", message: "Reconnecting to MapTile…" };
     if (!state) showEmpty(result);
