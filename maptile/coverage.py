@@ -57,9 +57,10 @@ def find_clean_rectangle(mosaic, progress=lambda _done, _total: None):
 
     def strips():
         progress(0, height)
+        tiles = {}
         for y in range(top, bottom, rows):
             end = min(bottom, y + rows)
-            image, _ = mosaic.render_region((left, y, right, end))
+            image, _ = mosaic.render_region((left, y, right, end), tiles=tiles)
             yield np.asarray(image.getchannel("A"))
             progress(end - top, height)
 

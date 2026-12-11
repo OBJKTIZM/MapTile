@@ -180,7 +180,16 @@ class SourceImages:
         return self.decoded.get(("rgba", source.cache_key, convert_profile), load,
                                 lambda image: image.width * image.height * 4)
 
-    def safe_alpha(self, source, image):
+    def level(self, source, factor, convert_profile=False):
+        """A box-filtered 1/factor copy for overviews, kept with the matching data."""
+        def load():
+            image = self.rgba(source, convert_profile)
+            return image.reduce(factor) if factor > 1 else image
+
+        return self.features.get(("level", source.cache_key, factor, bool(convert_profile and source.profile)),
+                                 load, lambda image: image.width * image.height * 4)
+
+    def safe_alpha(self, source, image, factor=1):
         def load():
             alpha = image.getchannel("A")
             width, height = alpha.size
@@ -196,8 +205,8 @@ class SourceImages:
             alpha.paste(0, (0, max(0, height - 2), width, height))
             return alpha
 
-        return self.decoded.get(("safe-alpha", source.cache_key), load,
-                                lambda mask: mask.width * mask.height)
+        cache = self.decoded if factor == 1 else self.features
+        return cache.get(("safe-alpha", source.cache_key, factor), load, lambda mask: mask.width * mask.height)
 
     def gray(self, source):
         # Decode without caching the RGBA copy: alignment needs one byte per pixel, not four.

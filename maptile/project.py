@@ -65,6 +65,22 @@ def _sample_corner_matrix(matrix):
     return adjusted
 
 
+def _contributors(pasted, clip):
+    """Sources whose pasted pixels fall inside clip, or anywhere when clip is None."""
+    return sorted(index for index, mask, (left, top) in pasted
+                  if clip is None or mask.crop((clip[0] - left, clip[1] - top,
+                                                clip[2] - left, clip[3] - top)).getbbox())
+
+
+def _overview_level(scale_x, scale_y):
+    """The largest power-of-two reduction, up to 8, that stays at or above the output scale."""
+    scale = max(scale_x, scale_y)
+    level = 1
+    while level < 8 and level * 2 * scale <= 1:
+        level *= 2
+    return level
+
+
 def is_whole_pixel_shift(matrix):
     return (np.allclose(matrix[:2, :2], np.eye(2), atol=1e-9, rtol=0) and
             np.allclose(matrix[:2, 2], np.rint(matrix[:2, 2]), atol=1e-9, rtol=0))
@@ -184,19 +200,16 @@ class Mosaic:
         elif pending:
             report("Finding likely neighbors", 0, len(pending))
             for index, (a, b) in enumerate(pending, 1):
-                if matching[a].size != matching[b].size:
-                    primary.append((a, b, None))
+                key = (source_hashes[a], source_hashes[b])
+                if key in old_screen:
+                    score, hint = old_screen[key], None
                 else:
-                    key = (source_hashes[a], source_hashes[b])
-                    if key in old_screen:
-                        score, hint = old_screen[key], None
-                    else:
-                        score, hint = screen_pair(matching[a], matching[b])
-                    if score >= MIN_NEIGHBOR_SCORE:
-                        primary.append((a, b, hint))
-                    else:
-                        self.screen_cache[key] = score
-                        reserve.append((score, a, b))
+                    score, hint = screen_pair(matching[a], matching[b])
+                if score >= MIN_NEIGHBOR_SCORE:
+                    primary.append((a, b, hint))
+                else:
+                    self.screen_cache[key] = score
+                    reserve.append((score, a, b))
                 report("Finding likely neighbors", index, len(pending))
 
         def check(jobs, phase):
@@ -296,21 +309,45 @@ class Mosaic:
             self.color = "Shared source ICC profile" if self.profile else "Untagged source RGB"
 
     def _render_window(self, box, scale_x=1.0, scale_y=1.0, clip=None):
+        output, pasted = self._compose(box, scale_x, scale_y)
+        return output, _contributors(pasted, clip)
+
+    def _compose(self, box, scale_x=1.0, scale_y=1.0):
+        """Render a window and record each source's pasted mask for contributor checks."""
         x, y, x1, y1 = box
         width = max(1, round((x1 - x) * scale_x))
         height = max(1, round((y1 - y) * scale_y))
         output = Image.new("RGBA", (width, height))
-        used_sources = []
+        pasted = []
         target_from_project = np.array([[scale_x, 0., -x * scale_x], [0., scale_y, -y * scale_y], [0., 0., 1.]])
         for index in sorted(self.placements):
             a, b, c, d = self.footprints[index]
             if c <= x or a >= x1 or d <= y or b >= y1:
                 continue
             source = self.sources[index]
-            original = self.images.rgba(source, self.convert_to_srgb)
             transform = self.placements[index]
             mapping = target_from_project @ _sample_corner_matrix(transform)
-            if is_whole_pixel_shift(mapping):
+            # Overviews sample a cached, box-filtered level of each source instead of the
+            # full-resolution pixels, and only transform the source's own footprint.
+            level = _overview_level(scale_x, scale_y)
+            if level > 1:
+                original = self.images.level(source, level, self.convert_to_srgb)
+                mapping = mapping @ np.diag([level, level, 1.])
+                fl, ft = np.floor([(a - x) * scale_x - 2, (b - y) * scale_y - 2]).astype(int)
+                fr, fb = np.ceil([(c - x) * scale_x + 2, (d - y) * scale_y + 2]).astype(int)
+                fl, ft, fr, fb = max(0, fl), max(0, ft), min(width, fr), min(height, fb)
+                if fr <= fl or fb <= ft:
+                    continue
+                mapping = np.array([[1., 0., -fl], [0., 1., -ft], [0., 0., 1.]]) @ mapping
+                inverse = np.linalg.inv(mapping)[:2].ravel()
+                pixels = original.transform((fr - fl, fb - ft), Image.Transform.AFFINE, inverse,
+                                            Image.Resampling.BICUBIC, fillcolor=(0, 0, 0, 0))
+                valid = self.images.safe_alpha(source, original, level).transform(
+                    pixels.size, Image.Transform.AFFINE, inverse, Image.Resampling.NEAREST, fillcolor=0)
+                pixels.putalpha(valid)
+                destination = (fl, ft)
+            elif is_whole_pixel_shift(mapping):
+                original = self.images.rgba(source, self.convert_to_srgb)
                 tx, ty = np.rint(mapping[:2, 2]).astype(int)
                 left, top = max(0, tx), max(0, ty)
                 right, bottom = min(width, tx + original.width), min(height, ty + original.height)
@@ -319,6 +356,7 @@ class Mosaic:
                 pixels = original.crop((left - tx, top - ty, right - tx, bottom - ty))
                 destination = (left, top)
             else:
+                original = self.images.rgba(source, self.convert_to_srgb)
                 inverse = np.linalg.inv(mapping)[:2].ravel()
                 pixels = original.transform(
                     output.size, Image.Transform.AFFINE, inverse,
@@ -332,16 +370,15 @@ class Mosaic:
             pl, pt = destination
             covered = output.getchannel("A").crop((pl, pt, pl + pixels.width, pt + pixels.height))
             mask = ImageChops.subtract(mask, covered)
-            if mask.getbbox():
+            if extent := mask.getbbox():
                 output.paste(pixels, destination, mask)
-                if clip is None or mask.crop((clip[0] - pl, clip[1] - pt,
-                                             clip[2] - pl, clip[3] - pt)).getbbox():
-                    used_sources.append(index)
+                pasted.append((index, mask.crop(extent), (pl + extent[0], pt + extent[1])))
                 if output.getchannel("A").getextrema()[0] == 255:
                     break
-        return output, sorted(used_sources)
+        return output, pasted
 
-    def render_region(self, box, scale_x=1.0, scale_y=1.0):
+    def render_region(self, box, scale_x=1.0, scale_y=1.0, tiles=None):
+        """Render a box. Pass a dict as tiles to reuse grid tiles across a row-major pass."""
         if scale_x != 1 or scale_y != 1:
             return self._render_window(box, scale_x, scale_y)
         x, y, x1, y1 = box
@@ -361,9 +398,18 @@ class Mosaic:
                 tile_y1 = min(tile_y + RENDER_TILE_SIZE, bottom)
                 clip = (max(x, tile_x) - tile_x, max(y, tile_y) - tile_y,
                         min(x1, tile_x1) - tile_x, min(y1, tile_y1) - tile_y)
-                tile, used = self._render_window((tile_x, tile_y, tile_x1, tile_y1), clip=clip)
+                if tiles is not None and (tile_x, tile_y) in tiles:
+                    tile, pasted = tiles[tile_x, tile_y]
+                else:
+                    tile, pasted = self._compose((tile_x, tile_y, tile_x1, tile_y1))
+                    if tiles is not None:
+                        tiles[tile_x, tile_y] = tile, pasted
                 output.paste(tile.crop(clip), (tile_x + clip[0] - x, tile_y + clip[1] - y))
-                contributors.update(used)
+                contributors.update(_contributors(pasted, clip))
+        if tiles is not None:
+            # Later requests in a row-major pass lie to the right or below this box.
+            for key in [key for key in tiles if key[0] + RENDER_TILE_SIZE <= x1 and key[1] + RENDER_TILE_SIZE <= y1]:
+                del tiles[key]
         return output, sorted(contributors)
 
     def _png(self, image, *, compress_level=6):

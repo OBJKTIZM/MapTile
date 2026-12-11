@@ -65,9 +65,9 @@ def refine_layout(placements, joins, used):
     columns = {group: slice(i * 4, i * 4 + 4) for i, group in enumerate(movable)}
     centers = {group: np.mean([placements[i][:2, 2] for i in groups if groups[i] == group], axis=0)
                for group in movable}
-    design = []
-    targets = []
-    weights = []
+    # Each join touches at most two groups, so keep its rows in a narrow local block
+    # (at most 8 columns) instead of a dense row over every movable group.
+    edges = []
     for a, b, match, fraction in overlaps:
         left_group, right_group = groups[a], groups[b]
         if left_group == right_group:
@@ -75,33 +75,44 @@ def refine_layout(placements, joins, used):
         training = ~match.withheld
         left = project(placements[a], match.left_points[training])
         right = project(placements[b], match.right_points[training])
-        rows = np.zeros((len(left), 2, 4 * len(movable)))
+        blocks, slots = [], []
         if left_group in columns:
-            rows[:, :, columns[left_group]] = _correction_block(left, centers[left_group])
+            blocks.append(_correction_block(left, centers[left_group]))
+            slots.append(columns[left_group])
         if right_group in columns:
-            rows[:, :, columns[right_group]] = -_correction_block(right, centers[right_group])
-        design.append(rows)
-        targets.append(right - left)
+            blocks.append(-_correction_block(right, centers[right_group]))
+            slots.append(columns[right_group])
+        local = np.concatenate(blocks, axis=2).reshape(-1, 4 * len(blocks))
         # Balance coverage and validation quality across edges. Point count
         # alone should not let one large overlap dominate the adjustment.
         confidence = np.sqrt(min(1, fraction / 0.15)) / (0.35 + match.rms)
-        weights.append(np.full(len(left), confidence / len(left)))
+        edges.append((local, (right - left).ravel(), np.full(len(left), confidence / len(left)), slots))
 
-    if not design:
+    if not edges:
         return placements, None
-    design = np.concatenate(design)
-    targets = np.concatenate(targets)
-    weights = np.concatenate(weights)
-    flat = design.reshape(-1, 4 * len(movable))
-    rhs = targets.ravel()
-    residual = np.linalg.norm(targets, axis=1)
+    width = 4 * len(movable)
+    residuals = [np.linalg.norm(target.reshape(-1, 2), axis=1) for _, target, _, _ in edges]
     for _ in range(ITERATIONS):
-        robust = np.minimum(1, HUBER_DISTANCE / np.maximum(residual, 1e-9))
-        factors = np.repeat(np.sqrt(weights * robust), 2)
-        estimate, _, rank, _ = np.linalg.lstsq(flat * factors[:, None], rhs * factors, rcond=None)
-        if rank < flat.shape[1]:
+        # Compress each weighted edge with a QR factorization. The stacked R factors
+        # give the same least-squares problem as the full rows, with far fewer rows.
+        rows, rhs = [], []
+        for (local, target, weight, slots), residual in zip(edges, residuals):
+            robust = np.minimum(1, HUBER_DISTANCE / np.maximum(residual, 1e-9))
+            factors = np.repeat(np.sqrt(weight * robust), 2)
+            q, r = np.linalg.qr(local * factors[:, None])
+            row = np.zeros((len(r), width))
+            for i, slot in enumerate(slots):
+                row[:, slot] = r[:, i * 4:i * 4 + 4]
+            rows.append(row)
+            rhs.append(q.T @ (target * factors))
+        compact = np.concatenate(rows)
+        estimate, _, rank, _ = np.linalg.lstsq(compact, np.concatenate(rhs), rcond=None)
+        if rank < width:
             return placements, None
-        residual = np.linalg.norm((flat @ estimate - rhs).reshape(-1, 2), axis=1)
+        residuals = []
+        for local, target, _, slots in edges:
+            values = np.concatenate([estimate[slot] for slot in slots])
+            residuals.append(np.linalg.norm((local @ values - target).reshape(-1, 2), axis=1))
 
     corrections = {}
     for group in movable:

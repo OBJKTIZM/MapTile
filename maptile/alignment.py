@@ -53,10 +53,14 @@ class RegistrationImage:
     @property
     def spectrum(self):
         """A small, tapered image for screening possible neighbors."""
-        return self.images.features.get(("spectrum", self.source.cache_key), self._spectrum,
-                                        lambda result: result[0].nbytes)
+        return self.padded_spectrum(None)
 
-    def _spectrum(self):
+    def padded_spectrum(self, shape):
+        """The screening spectrum, zero-padded to shape so different sizes can be compared."""
+        return self.images.features.get(("spectrum", self.source.cache_key, shape),
+                                        lambda: self._spectrum(shape), lambda result: result[0].nbytes)
+
+    def _spectrum(self, shape=None):
         thumb = self.reduced(8)
         pixels = np.asarray(thumb, dtype=np.float32)
         pixels -= pixels.mean()
@@ -70,14 +74,23 @@ class RegistrationImage:
                 taper[:edge] = np.linspace(0, 1, edge)
                 taper[-edge:] = taper[:edge][::-1]
                 pixels *= taper[:, None] if axis == 0 else taper
-        shape = tuple(1 << (2 * length - 1).bit_length() for length in pixels.shape)
+        shape = shape or _fft_shape(pixels.shape)
         return np.fft.rfft2(pixels, s=shape, axes=(0, 1)), shape, pixels.shape
+
+
+def _fft_shape(thumb_shape):
+    return tuple(1 << (2 * length - 1).bit_length() for length in thumb_shape)
 
 
 def screen_pair(left, right):
     """Return phase correlation strength and, for clear peaks, a translation seed."""
     first, shape, thumb_shape = left.spectrum
-    second, _, _ = right.spectrum
+    second, other_shape, _ = right.spectrum
+    if other_shape != shape:
+        # Screenshots of different sizes share one padded FFT grid.
+        shape = tuple(max(pair) for pair in zip(shape, other_shape))
+        first, _, _ = left.padded_spectrum(shape)
+        second, _, _ = right.padded_spectrum(shape)
     cross = first * second.conj()
     correlation = np.fft.irfft2(cross / np.maximum(np.abs(cross), 1e-6), s=shape, axes=(0, 1))
     y, x = np.unravel_index(correlation.argmax(), shape)

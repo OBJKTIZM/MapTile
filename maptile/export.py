@@ -155,10 +155,10 @@ def _manifest(mosaic, bounds, revision, destination, created, coverage_pixels, c
     return manifest
 
 
-def _render_box(mosaic, bounds, window):
+def _render_box(mosaic, bounds, window, tiles=None):
     left, top, _, _ = bounds
     x, y = left + int(window.col_off), top + int(window.row_off)
-    return mosaic.render_region((x, y, x + int(window.width), y + int(window.height)))
+    return mosaic.render_region((x, y, x + int(window.width), y + int(window.height)), tiles=tiles)
 
 
 def _tiff_tile_size(path):
@@ -250,8 +250,11 @@ def export_mosaic(mosaic, directory, revision=None, progress=lambda _message, _d
             with (rasterio.open(master_path, "w", **_tiff_options(width, height, 3),
                                 photometric="RGB", predictor=2, **color) as master,
                   rasterio.open(coverage_path, "w", **_tiff_options(width, height, 1)) as coverage):
+                # A clean rectangle is not aligned to the render grid, so neighboring
+                # windows share grid tiles. Render each shared tile once.
+                tiles = {}
                 for done, (_, window) in enumerate(master.block_windows(1), 1):
-                    rendered, used = _render_box(mosaic, bounds, window)
+                    rendered, used = _render_box(mosaic, bounds, window, tiles)
                     rgba = np.asarray(rendered)
                     master.write(np.moveaxis(rgba[:, :, :3], -1, 0), window=window)
                     coverage.write(rgba[:, :, 3], 1, window=window)
