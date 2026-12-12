@@ -106,7 +106,7 @@ class SourceImages:
     def __init__(self, decoded_bytes=256 * MIB, feature_bytes=320 * MIB):
         self.decoded = ImageCache(decoded_bytes)
         self.features = ImageCache(feature_bytes)
-        # The 1/8-scale screening thumbnails stay apart from the large features, so a busy
+        # The screening thumbnails stay apart from the large features, so a busy
         # feature cache never forces a full decode just to rebuild a thumbnail.
         self.thumbnails = ImageCache(64 * MIB)
         self._backings = WeakValueDictionary()

@@ -29,12 +29,18 @@ class Candidate:
         return not self.reason
 
 
+SCREEN_THUMBNAIL = 200
+
+
 class RegistrationImage:
     def __init__(self, source, images):
         self.source = source
         self.images = images
         self.size = source.size
         self.mask_corner = source.mask_corner
+        # Screen neighbors on thumbnails at least SCREEN_THUMBNAIL px on the short side, so the
+        # screening threshold means the same thing for 1000 px and 2000 px screenshots.
+        self.screen_scale = next((scale for scale in (8, 4, 2) if min(self.size) >= scale * SCREEN_THUMBNAIL), 1)
 
     @property
     def native(self):
@@ -47,26 +53,21 @@ class RegistrationImage:
                 (max(1, round(width / scale)), max(1, round(height / scale))), Image.Resampling.LANCZOS)
             return np.asarray(thumb, dtype=np.uint8 if scale == 8 else np.float32)
 
-        cache = self.images.thumbnails if scale == 8 else self.images.features
+        cache = self.images.thumbnails if scale in (8, self.screen_scale) else self.images.features
         return cache.get(("reduced", self.source.cache_key, scale), load, lambda array: array.nbytes)
 
-    @property
-    def spectrum(self):
-        """A small, tapered image for screening possible neighbors."""
-        return self.padded_spectrum(None)
+    def spectrum(self, scale, shape=None):
+        """A small, tapered image for screening possible neighbors, optionally zero-padded to shape."""
+        return self.images.features.get(("spectrum", self.source.cache_key, scale, shape),
+                                        lambda: self._spectrum(scale, shape), lambda result: result[0].nbytes)
 
-    def padded_spectrum(self, shape):
-        """The screening spectrum, zero-padded to shape so different sizes can be compared."""
-        return self.images.features.get(("spectrum", self.source.cache_key, shape),
-                                        lambda: self._spectrum(shape), lambda result: result[0].nbytes)
-
-    def _spectrum(self, shape=None):
-        thumb = self.reduced(8)
+    def _spectrum(self, scale, shape=None):
+        thumb = self.reduced(scale)
         pixels = np.asarray(thumb, dtype=np.float32)
         pixels -= pixels.mean()
         if all(self.mask_corner):
             mw, mh = self.mask_corner
-            pixels[:(mh + 7) // 8, :(mw + 7) // 8] = 0
+            pixels[:(mh + scale - 1) // scale, :(mw + scale - 1) // scale] = 0
         for axis, length in enumerate(pixels.shape):
             edge = min(12, length // 4)
             if edge:
@@ -84,13 +85,14 @@ def _fft_shape(thumb_shape):
 
 def screen_pair(left, right):
     """Return phase correlation strength and, for clear peaks, a translation seed."""
-    first, shape, thumb_shape = left.spectrum
-    second, other_shape, _ = right.spectrum
+    scale = min(left.screen_scale, right.screen_scale)
+    first, shape, thumb_shape = left.spectrum(scale)
+    second, other_shape, _ = right.spectrum(scale)
     if other_shape != shape:
         # Screenshots of different sizes share one padded FFT grid.
         shape = tuple(max(pair) for pair in zip(shape, other_shape))
-        first, _, _ = left.padded_spectrum(shape)
-        second, _, _ = right.padded_spectrum(shape)
+        first, _, _ = left.spectrum(scale, shape)
+        second, _, _ = right.spectrum(scale, shape)
     cross = first * second.conj()
     correlation = np.fft.irfft2(cross / np.maximum(np.abs(cross), 1e-6), s=shape, axes=(0, 1))
     y, x = np.unravel_index(correlation.argmax(), shape)
