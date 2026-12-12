@@ -25,6 +25,7 @@
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
     <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.9.6c0 1.7-2.5 2.2-2.5 3.8m0 3.2v.1"/></symbol>
   </svg>
   <main>
     <aside aria-label="Project controls">
@@ -78,7 +79,37 @@
     </aside>
     <section id="stage" class="stage" aria-label="Mosaic viewer">
       <canvas id="viewer" aria-label="Stitched screenshot mosaic"></canvas>
-      <div id="empty" class="empty"><span class="spinner"></span><span id="empty-text">Reading screenshots</span></div>
+      <div id="empty" class="empty">
+        <span class="spinner"></span><span id="empty-text">Reading screenshots</span>
+        <div class="empty-tips">
+          <p class="tips-heading">Capture tips</p>
+          <ul>
+            <li>Overlap each neighboring screenshot by about <strong>15%</strong> or more.</li>
+            <li>Keep the same zoom level and map orientation in every shot.</li>
+            <li>Capture in any order. PNG and JPEG both work.</li>
+            <li>Keep map controls in the same corner, or out of view.</li>
+          </ul>
+          <p class="tips-more">For a step-by-step guide, use <svg aria-hidden="true"><use href="#help"/></svg> at the top right.</p>
+        </div>
+      </div>
+      <button class="help-button" popovertarget="help-panel" title="How MapTile works" aria-label="How MapTile works">
+        <svg aria-hidden="true"><use href="#help"/></svg>
+      </button>
+      <div id="help-panel" class="help-panel" popover aria-labelledby="help-title">
+        <div class="dialog-heading">
+          <div><h2 id="help-title">How MapTile works</h2></div>
+          <button popovertarget="help-panel" popovertargetaction="hide" title="Close" aria-label="Close guide"><svg aria-hidden="true"><use href="#close"/></svg></button>
+        </div>
+        <ol class="help-steps">
+          <li><strong>Start a project.</strong> <em>New</em> creates a project folder. <em>Open</em> picks up a saved project where you left off.</li>
+          <li><strong>Capture screenshots.</strong> Use the same zoom level and map orientation, and overlap each neighbor by about 15% or more. Any order works.</li>
+          <li><strong>Add them.</strong> Drop PNG or JPEG screenshots on the viewer, or save them straight into the project folder. The button beside the project name opens it in Finder.</li>
+          <li><strong>Let MapTile stitch.</strong> It finds neighboring screenshots, places each one, and saves the layout automatically. Progress shows at the bottom right.</li>
+          <li><strong>Explore.</strong> Drag to pan and scroll to zoom. <em>100%</em> shows native pixels, and <em>Fit</em> returns to the whole mosaic. Full detail loads when you pause.</li>
+          <li><strong>Review joins (optional).</strong> <em>Alignment</em> lists joins MapTile was unsure about. Click one to find it on the mosaic. <em>Source outlines</em> show each screenshot's edges.</li>
+          <li><strong>Export.</strong> <em>Mosaic TIFF</em> saves the full mosaic, or the largest gap-free <em>Clean Rectangle</em>, with a coverage mask and a record of each placement. <em>Crop PNG</em> saves a selected area.</li>
+        </ol>
+      </div>
       <div class="zoom-toolbar" role="toolbar" aria-label="Viewer controls" hidden>
         <button id="minus-btn" title="Zoom out" aria-label="Zoom out"><svg aria-hidden="true"><use href="#minus"/></svg></button>
         <button id="scale-btn" class="scale" title="Show native pixels" aria-label="Show native pixels">100%</button>

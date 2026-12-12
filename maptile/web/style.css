@@ -235,7 +235,7 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .zoom-toolbar {
   position: absolute;
   top: 12px;
-  right: 12px;
+  right: 54px;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -254,6 +254,57 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   color: var(--muted);
 }
 .zoom-toolbar .scale { min-width: 43px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.empty-tips {
+  display: grid;
+  gap: 8px;
+  max-width: 340px;
+  margin-top: 14px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+}
+.empty-tips ul { display: grid; gap: 4px; margin: 0; padding-left: 16px; }
+.empty-tips li::marker { color: #6b6b6b; }
+.empty-tips strong { color: var(--text); font-weight: 600; }
+.tips-heading { color: var(--text); font-weight: 600; }
+.tips-more { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.tips-more svg { width: 14px; height: 14px; }
+.help-button {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--sidebar);
+  box-shadow: 0 3px 16px #0006;
+  color: var(--muted);
+}
+.help-button svg { width: 18px; height: 18px; }
+.help-button:hover { color: var(--text); }
+.help-panel {
+  position: fixed;
+  inset: 56px 12px auto auto;
+  width: min(380px, calc(100vw - 24px));
+  max-height: calc(100dvh - 68px);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid #464646;
+  border-radius: 8px;
+  box-shadow: 0 12px 40px #000a;
+}
+.help-steps { display: grid; gap: 11px; margin: 0; padding: 14px 16px 16px 36px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.help-steps li::marker { color: var(--text); font-weight: 600; }
+.help-steps strong { color: var(--text); font-weight: 600; }
+.help-steps em { font-style: normal; color: var(--text); }
 .divider { border-left: 1px solid var(--line); align-self: stretch; margin: 3px 2px; }
 
 dialog {
@@ -297,6 +348,8 @@ dialog::backdrop { background: #000c; }
   .project-actions .action { padding-inline: 3px; gap: 3px; }
   .section-body { padding-inline: 7px; }
   summary { padding-inline: 6px; gap: 4px; }
-  .zoom-toolbar { top: 8px; right: 8px; }
+  .zoom-toolbar { top: 8px; right: 50px; }
+  .help-button { top: 8px; right: 8px; }
+  .help-panel { inset: 50px 8px auto auto; width: min(380px, calc(100vw - 16px)); }
 }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
